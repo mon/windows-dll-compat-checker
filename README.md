@@ -90,6 +90,10 @@ I also found on Windows 7 that it has API set DLLs that forward to kernel32
 it blows up anyway. So the INI files keep track of forwarded exports too and
 make sure they point somewhere valid.
 
+In addition, turns out kernel32.dll has exports that reference API sets (and
+*those* DLLs are stubs, damn microsoft this design is wild), which is mapped via
+`apisetschema.dll`. So we parse that too.
+
 ## Building etc
 
 **NOTE** the code is almost entirely AI generated, so don't look too far into

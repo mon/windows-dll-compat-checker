@@ -46,3 +46,18 @@ pub struct PeInput {
     pub subsystem_version: (u16, u16),
     pub is_dll: bool,
 }
+
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ApiSetHosts {
+    pub default: Option<CaseInsensitiveString>,
+    pub by_importer: IndexMap<CaseInsensitiveString, CaseInsensitiveString>,
+}
+
+/// Keyed by the api set's DLL name, e.g. "api-ms-win-core-heap-l1-1-0.dll"
+pub type ApiSetMap = IndexMap<CaseInsensitiveString, ApiSetHosts>;
+
+impl ApiSetHosts {
+    pub fn host_for(&self, importer: &CaseInsensitiveString) -> Option<&CaseInsensitiveString> {
+        self.by_importer.get(importer).or(self.default.as_ref())
+    }
+}

@@ -6,7 +6,7 @@ use goblin::pe::section_table::SectionTable;
 use goblin::pe::utils;
 use indexmap::IndexMap;
 
-use crate::types::{DllExports, DllImports, Export, ForwardTarget, Import, PeInput};
+use crate::types::{ApiSetHosts, ApiSetMap, DllExports, DllImports, Export, ForwardTarget, Import, PeInput};
 
 fn read_str_at_rva<'a>(
     bytes: &'a [u8],
@@ -152,6 +152,68 @@ pub fn parse_pe_input(name: &str, bytes: &[u8]) -> Result<PeInput> {
         subsystem_version,
         is_dll,
     })
+}
+
+fn read_u32(data: &[u8], offset: usize) -> Result<u32> {
+    data.get(offset..offset + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| anyhow!("api set schema read out of bounds at {offset:#x}"))
+}
+
+fn read_utf16(data: &[u8], offset: u32, len: u32) -> Result<String> {
+    let (offset, len) = (offset as usize, len as usize);
+    let raw = data
+        .get(offset..offset + len)
+        .ok_or_else(|| anyhow!("api set schema string out of bounds at {offset:#x}"))?;
+    let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    String::from_utf16(&units).context("invalid UTF-16 in api set schema")
+}
+
+/// Windows 7 (version 2) layout. Names omit the "api-" prefix and ".dll" suffix.
+fn parse_api_set_v2(data: &[u8]) -> Result<ApiSetMap> {
+    let count = read_u32(data, 4)? as usize;
+    let mut map = ApiSetMap::new();
+    for i in 0..count {
+        let entry = 8 + 12 * i;
+        let name = read_utf16(data, read_u32(data, entry)?, read_u32(data, entry + 4)?)?;
+        let values = read_u32(data, entry + 8)? as usize;
+        let mut hosts = ApiSetHosts::default();
+        for j in 0..read_u32(data, values)? as usize {
+            let value = values + 4 + 16 * j;
+            let importer = read_utf16(data, read_u32(data, value)?, read_u32(data, value + 4)?)?;
+            let host = read_utf16(data, read_u32(data, value + 8)?, read_u32(data, value + 12)?)?;
+            if host.is_empty() {
+                continue;
+            }
+            if importer.is_empty() {
+                hosts.default = Some(host.into());
+            } else {
+                hosts.by_importer.insert(importer.into(), host.into());
+            }
+        }
+        map.insert(format!("api-{}.dll", name.to_ascii_lowercase()).into(), hosts);
+    }
+    Ok(map)
+}
+
+/// Returns None if the file has no .apiset section (i.e. isn't apisetschema.dll).
+/// Unparseable PEs also return None, as the callers report those when parsing exports.
+pub fn parse_api_set_schema(name: &str, bytes: &[u8]) -> Result<Option<ApiSetMap>> {
+    let Ok(pe) = goblin::pe::PE::parse(bytes) else {
+        return Ok(None);
+    };
+    let Some(section) = pe.sections.iter().find(|s| &s.name == b".apiset\0") else {
+        return Ok(None);
+    };
+    let start = section.pointer_to_raw_data as usize;
+    let len = section.size_of_raw_data.min(section.virtual_size) as usize;
+    let data = bytes
+        .get(start..start + len)
+        .ok_or_else(|| anyhow!(".apiset section of '{name}' is out of bounds"))?;
+    match read_u32(data, 0)? {
+        2 => parse_api_set_v2(data).map(Some),
+        v => Err(anyhow!("unsupported api set schema version {v} in '{name}'")),
+    }
 }
 
 #[cfg(test)]

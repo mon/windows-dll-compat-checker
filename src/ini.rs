@@ -6,13 +6,44 @@ use std::fs::File;
 use std::io::{BufWriter, Cursor};
 use std::path::Path;
 
-use crate::types::{DllExports, Export, ForwardTarget, Import};
+use crate::types::{ApiSetHosts, ApiSetMap, DllExports, Export, ForwardTarget, Import};
 
 #[derive(Embed)]
 #[folder = "premade_ini/"]
 #[prefix = "PREMADE/"]
 #[include = "*.ini"]
 pub struct EmbeddedInis;
+
+const API_SET_SECTION: &str = "API_SET";
+
+#[derive(Default)]
+pub struct IniContents {
+    pub dlls: Vec<DllExports>,
+    pub version: Option<(u16, u16)>,
+    pub api_sets: ApiSetMap,
+}
+
+// Value is a comma-separated host list: "host.dll" is the default host,
+// "importer.dll:host.dll" applies only when importer.dll is the one importing.
+fn encode_api_set_hosts(hosts: &ApiSetHosts) -> String {
+    hosts.default.iter().map(|h| h.to_string())
+        .chain(hosts.by_importer.iter().map(|(imp, h)| format!("{imp}:{h}")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn decode_api_set_hosts(value: &str) -> ApiSetHosts {
+    let mut hosts = ApiSetHosts::default();
+    for part in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.split_once(':') {
+            Some((importer, host)) => {
+                hosts.by_importer.insert(importer.trim().into(), host.trim().into());
+            }
+            None => hosts.default = Some(part.into()),
+        }
+    }
+    hosts
+}
 
 fn encode_unnamed_ranges(ordinals: &mut Vec<u16>) -> String {
     ordinals.sort_unstable();
@@ -109,7 +140,7 @@ fn decode_forward(target: &str, export_name: Option<&str>, ctx: &impl Fn() -> St
     }
 }
 
-pub fn read_ini(path: &Path) -> Result<(Vec<DllExports>, Option<(u16, u16)>)> {
+pub fn read_ini(path: &Path) -> Result<IniContents> {
     // rust_embed keys always use forward slashes.
     let embed_key = path.to_string_lossy().replace('\\', "/");
     let try_ini = match EmbeddedInis::get(&embed_key) {
@@ -122,6 +153,7 @@ pub fn read_ini(path: &Path) -> Result<(Vec<DllExports>, Option<(u16, u16)>)> {
     let mut result = Vec::new();
     let mut extend_files: Vec<String> = Vec::new();
     let mut meta_subsystem_version: Option<(u16, u16)> = None;
+    let mut api_sets = ApiSetMap::new();
 
     for (section_name, props) in ini.iter() {
         let Some(dll_name) = section_name else {
@@ -139,6 +171,13 @@ pub fn read_ini(path: &Path) -> Result<(Vec<DllExports>, Option<(u16, u16)>)> {
                         }
                     }
                 }
+            }
+            continue;
+        }
+
+        if dll_name == API_SET_SECTION {
+            for (key, value) in props.iter() {
+                api_sets.insert(key.into(), decode_api_set_hosts(value));
             }
             continue;
         }
@@ -187,17 +226,20 @@ pub fn read_ini(path: &Path) -> Result<(Vec<DllExports>, Option<(u16, u16)>)> {
     }
 
     let parent = path.parent().unwrap_or(Path::new("."));
-    let mut extended: Vec<DllExports> = Vec::new();
+    let mut extended = IniContents::default();
     for filename in &extend_files {
-        let (ext_dlls, ext_version) = read_ini(&parent.join(filename))?;
-        extended.extend(ext_dlls);
-        if let Some(v) = ext_version {
+        let ext = read_ini(&parent.join(filename))?;
+        extended.dlls.extend(ext.dlls);
+        extended.api_sets.extend(ext.api_sets);
+        if let Some(v) = ext.version {
             meta_subsystem_version = Some(meta_subsystem_version.map_or(v, |mv| mv.max(v)));
         }
     }
-    extended.extend(result);
+    extended.dlls.extend(result);
+    extended.api_sets.extend(api_sets);
+    extended.version = meta_subsystem_version;
 
-    Ok((extended, meta_subsystem_version))
+    Ok(extended)
 }
 
 #[cfg(test)]
@@ -300,8 +342,8 @@ mod tests {
         };
 
         let path = std::env::temp_dir().join("dll_checker_forward_roundtrip.ini");
-        write_ini(std::slice::from_ref(&dll), None, &path).unwrap();
-        let (read, _) = read_ini(&path).unwrap();
+        write_ini(std::slice::from_ref(&dll), None, &ApiSetMap::new(), &path).unwrap();
+        let read = read_ini(&path).unwrap().dlls;
         std::fs::remove_file(&path).ok();
 
         assert_eq!(read.len(), 1);
@@ -335,6 +377,16 @@ fn populate_dll_sections(ini: &mut Ini, dll_exports: &[DllExports]) {
     }
 }
 
+fn populate_api_set_section(ini: &mut Ini, api_sets: &ApiSetMap) {
+    if api_sets.is_empty() {
+        return;
+    }
+    let mut section = ini.with_section(Some(API_SET_SECTION));
+    for (name, hosts) in api_sets {
+        section.set(name.to_string(), encode_api_set_hosts(hosts));
+    }
+}
+
 fn flush_ini(ini: Ini, path: &Path) -> Result<()> {
     // write_to_file in rust-ini uses an unbuffered File, causing one syscall per
     // key-value pair. Wrapping in BufWriter reduces this to a handful of syscalls.
@@ -355,17 +407,19 @@ fn set_meta_subsystem_version(ini: &mut Ini, dll_exports: &[DllExports], explici
     }
 }
 
-pub fn write_ini(dll_exports: &[DllExports], version: Option<(u16, u16)>, path: &Path) -> Result<()> {
+pub fn write_ini(dll_exports: &[DllExports], version: Option<(u16, u16)>, api_sets: &ApiSetMap, path: &Path) -> Result<()> {
     let mut ini = Ini::new();
     set_meta_subsystem_version(&mut ini, dll_exports, version);
+    populate_api_set_section(&mut ini, api_sets);
     populate_dll_sections(&mut ini, dll_exports);
     flush_ini(ini, path)
 }
 
-pub fn write_ini_with_extend(dll_exports: &[DllExports], version: Option<(u16, u16)>, extend_file: &str, path: &Path) -> Result<()> {
+pub fn write_ini_with_extend(dll_exports: &[DllExports], version: Option<(u16, u16)>, api_sets: &ApiSetMap, extend_file: &str, path: &Path) -> Result<()> {
     let mut ini = Ini::new();
     ini.with_section(Some("META")).set("extend", extend_file);
     set_meta_subsystem_version(&mut ini, dll_exports, version);
+    populate_api_set_section(&mut ini, api_sets);
     populate_dll_sections(&mut ini, dll_exports);
     flush_ini(ini, path)
 }

@@ -158,3 +158,34 @@ fn os_version_exceeded_fails() {
         .assert()
         .failure();
 }
+
+fn apiset_ini(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("test_libs/apiset").join(name)
+}
+
+#[test]
+fn api_set_resolves_via_schema_not_stub() {
+    let libs = test_libs();
+    cmd()
+        .arg(libs.join("test_input.dll"))
+        .args(["--system", apiset_ini("good.ini").to_str().unwrap()])
+        .assert()
+        .success();
+}
+
+#[test]
+fn api_set_host_missing_export_fails() {
+    let libs = test_libs();
+    let output = cmd()
+        .arg(libs.join("test_input.dll"))
+        .args(["--system", apiset_ini("host_missing_export.ini").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("'transitive_impl.dll!TransFoo (api set)'"),
+        "stderr missing api set redirect: {stderr}"
+    );
+    assert!(!stderr.contains("'Foo'"), "Foo should resolve via impl.dll: {stderr}");
+}

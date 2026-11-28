@@ -14,7 +14,7 @@ use case_insensitive_string::CaseInsensitiveString;
 use clap::{CommandFactory, FromArgMatches, Parser};
 use indexmap::IndexMap;
 
-use types::{DllExports, Import, PeInput};
+use types::{ApiSetMap, DllExports, Import, PeInput};
 
 fn import_desc(import: &Import) -> String {
     match import {
@@ -23,24 +23,44 @@ fn import_desc(import: &Import) -> String {
     }
 }
 
+fn import_target_desc(import: &Import) -> String {
+    match import {
+        Import::ByName(name) => name.clone(),
+        Import::ByOrdinal(ord) => format!("#{ord}"),
+    }
+}
+
 /// Resolves an import against the system map, following forwarder exports
-/// (e.g. api set -> kernel32 -> kernelbase). Err describes the failure,
-/// including the forward chain when one was involved.
+/// (e.g. kernel32 -> kernelbase) and api set redirects. Err describes the
+/// failure, including the forward chain when one was involved.
 fn resolve_import(
     system_map: &IndexMap<CaseInsensitiveString, DllExports>,
+    api_sets: &ApiSetMap,
+    importer: &CaseInsensitiveString,
     dll_name: &CaseInsensitiveString,
     import: &Import,
 ) -> Result<(), String> {
     let orig = format!("import {} from '{}'", import_desc(import), dll_name);
     let mut chain: Vec<String> = Vec::new();
+    let mut importer = importer.clone();
     let mut dll = dll_name.clone();
     let mut import = import.clone();
     loop {
-        let via = if chain.is_empty() {
+        let via = |chain: &[String]| if chain.is_empty() {
             String::new()
         } else {
             format!(" forwards via '{}' but", chain.join("' -> '"))
         };
+        // The loader resolves api sets through apisetschema; the api-ms-win-*.dll
+        // stub files on disk are never loaded and their exports can disagree.
+        if let Some(hosts) = api_sets.get(&dll) {
+            let Some(host) = hosts.host_for(&importer) else {
+                return Err(format!("{orig}{} api set '{dll}' has no host for '{importer}'", via(&chain)));
+            };
+            chain.push(format!("{host}!{} (api set)", import_target_desc(&import)));
+            dll = host.clone();
+        }
+        let via = via(&chain);
         let Some(sys) = system_map.get(&dll) else {
             return Err(format!("{orig}{via} '{dll}' was not found in system sources"));
         };
@@ -61,17 +81,14 @@ fn resolve_import(
         let Some(fw) = &export.forward else {
             return Ok(());
         };
-        let target_desc = match &fw.import {
-            Import::ByName(name) => name.clone(),
-            Import::ByOrdinal(ord) => format!("#{ord}"),
-        };
-        chain.push(format!("{}!{}", fw.dll, target_desc));
+        chain.push(format!("{}!{}", fw.dll, import_target_desc(&fw.import)));
         if chain.len() > 32 {
             return Err(format!(
                 "{orig} has a forward chain that is too long (cycle?): '{}'",
                 chain.join("' -> '")
             ));
         }
+        importer = dll;
         dll = fw.dll.clone();
         import = fw.import.clone();
     }
@@ -160,17 +177,40 @@ fn expand_path_to_pe_files(path: &Path, ignore: &[String]) -> Result<Vec<PathBuf
     }
 }
 
-fn collect_system_sources(paths: &[PathBuf], ignore: &[String]) -> Result<(IndexMap<CaseInsensitiveString, DllExports>, Option<(u16, u16)>)> {
+fn load_api_set_schema(name: &str, bytes: &[u8], api_sets: &mut ApiSetMap) -> bool {
+    match pe::parse_api_set_schema(name, bytes) {
+        Ok(Some(schema)) => {
+            println!("API sets: {} from {name}", schema.len());
+            api_sets.extend(schema);
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            eprintln!("Warning: ignoring api set schema in '{name}': {e}");
+            false
+        }
+    }
+}
+
+struct SystemSources {
+    map: IndexMap<CaseInsensitiveString, DllExports>,
+    min_version: Option<(u16, u16)>,
+    api_sets: ApiSetMap,
+}
+
+fn collect_system_sources(paths: &[PathBuf], ignore: &[String]) -> Result<SystemSources> {
     let mut map: IndexMap<CaseInsensitiveString, DllExports> = IndexMap::new();
     let mut min_version: Option<(u16, u16)> = None;
+    let mut api_sets = ApiSetMap::new();
 
     for path in paths {
         if path.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("ini")).unwrap_or(false) {
-            let (dlls, version) = crate::ini::read_ini(path)?;
-            for entry in dlls {
+            let contents = crate::ini::read_ini(path)?;
+            for entry in contents.dlls {
                 map.insert(entry.name.clone().into(), entry);
             }
-            if let Some(v) = version {
+            api_sets.extend(contents.api_sets);
+            if let Some(v) = contents.version {
                 min_version = Some(min_version.map_or(v, |mv| mv.min(v)));
             }
         } else {
@@ -182,6 +222,9 @@ fn collect_system_sources(paths: &[PathBuf], ignore: &[String]) -> Result<(Index
                     .to_owned();
                 let bytes = fs::read(&file_path)
                     .with_context(|| format!("failed to read '{}'", file_path.display()))?;
+                if load_api_set_schema(&name, &bytes, &mut api_sets) {
+                    continue;
+                }
                 let entry = match pe::parse_exports(name.clone(), &bytes) {
                     Ok(e) => e,
                     Err(e) => {
@@ -195,12 +238,13 @@ fn collect_system_sources(paths: &[PathBuf], ignore: &[String]) -> Result<(Index
         }
     }
 
-    Ok((map, min_version))
+    Ok(SystemSources { map, min_version, api_sets })
 }
 
-fn collect_inputs(paths: &[PathBuf], ignore: &[String]) -> Result<(Vec<PeInput>, Vec<DllExports>)> {
+fn collect_inputs(paths: &[PathBuf], ignore: &[String]) -> Result<(Vec<PeInput>, Vec<DllExports>, ApiSetMap)> {
     let mut inputs = Vec::new();
     let mut exports = Vec::new();
+    let mut api_sets = ApiSetMap::new();
 
     for path in paths {
         for file_path in expand_path_to_pe_files(path, ignore)? {
@@ -211,6 +255,7 @@ fn collect_inputs(paths: &[PathBuf], ignore: &[String]) -> Result<(Vec<PeInput>,
                 .to_owned();
             let bytes = fs::read(&file_path)
                 .with_context(|| format!("failed to read '{}'", file_path.display()))?;
+            load_api_set_schema(&name, &bytes, &mut api_sets);
             let input = match pe::parse_pe_input(&name, &bytes) {
                 Ok(i) => i,
                 Err(e) => {
@@ -228,7 +273,7 @@ fn collect_inputs(paths: &[PathBuf], ignore: &[String]) -> Result<(Vec<PeInput>,
         }
     }
 
-    Ok((inputs, exports))
+    Ok((inputs, exports, api_sets))
 }
 
 fn premade_ini_help() -> String {
@@ -245,14 +290,14 @@ fn main() -> Result<()> {
         .unwrap();
 
     if let Some(ref common_path) = cli.merge_common {
-        let all_inputs: Vec<(PathBuf, Vec<DllExports>, Option<(u16, u16)>)> = cli.inputs.iter()
-            .map(|p| crate::ini::read_ini(p).map(|(dlls, ver)| (p.clone(), dlls, ver)))
+        let all_inputs: Vec<(PathBuf, crate::ini::IniContents)> = cli.inputs.iter()
+            .map(|p| crate::ini::read_ini(p).map(|c| (p.clone(), c)))
             .collect::<Result<_>>()?;
 
-        let (_, first_dlls, _) = &all_inputs[0];
-        let common: Vec<&DllExports> = first_dlls.iter().filter(|dll| {
-            all_inputs[1..].iter().all(|(_, other_dlls, _)| {
-                other_dlls.iter().any(|other| {
+        let first = &all_inputs[0].1;
+        let common: Vec<&DllExports> = first.dlls.iter().filter(|dll| {
+            all_inputs[1..].iter().all(|(_, other)| {
+                other.dlls.iter().any(|other| {
                     other.name == dll.name && other == *dll
                 })
             })
@@ -265,16 +310,20 @@ fn main() -> Result<()> {
             .and_then(|n| n.to_str())
             .with_context(|| format!("invalid file name '{}'", common_path.display()))?;
 
+        let api_sets_common = all_inputs[1..].iter().all(|(_, other)| other.api_sets == first.api_sets);
+        let empty_api_sets = ApiSetMap::new();
+        let common_api_sets = if api_sets_common { &first.api_sets } else { &empty_api_sets };
+
         let common_owned: Vec<DllExports> = common.iter().map(|d| (*d).clone()).collect();
-        crate::ini::write_ini(&common_owned, None, common_path)?;
+        crate::ini::write_ini(&common_owned, None, common_api_sets, common_path)?;
 
         let common_names: HashSet<&CaseInsensitiveString> = common
             .iter()
             .map(|d| &d.name)
             .collect();
 
-        for (input_path, dlls, version) in &all_inputs {
-            let non_common: Vec<DllExports> = dlls.iter()
+        for (input_path, contents) in &all_inputs {
+            let non_common: Vec<DllExports> = contents.dlls.iter()
                 .filter(|d| !common_names.contains(&d.name))
                 .cloned()
                 .collect();
@@ -288,14 +337,16 @@ fn main() -> Result<()> {
                 input_path.with_file_name(format!("{stem}_extend.{ext}"))
             };
 
-            crate::ini::write_ini_with_extend(&non_common, *version, common_filename, &out_path)?;
+            let api_sets = if api_sets_common { &empty_api_sets } else { &contents.api_sets };
+            crate::ini::write_ini_with_extend(&non_common, contents.version, api_sets, common_filename, &out_path)?;
             println!("Wrote {}", out_path.display());
         }
 
         return Ok(());
     }
 
-    let (mut system_map, ini_version) = collect_system_sources(&cli.system, &cli.ignore)?;
+    let SystemSources { map: mut system_map, min_version: ini_version, api_sets } =
+        collect_system_sources(&cli.system, &cli.ignore)?;
     let sys_exports: usize = system_map.values().map(|e| e.exports.len()).sum();
 
     let os_version = cli.os_version.clone().or_else(|| {
@@ -306,13 +357,13 @@ fn main() -> Result<()> {
     });
     println!("Loaded {sys_exports} exports from {} system DLLs", system_map.len());
 
-    let (inputs, input_exports) = collect_inputs(&cli.inputs, &cli.ignore)?;
+    let (inputs, input_exports, input_api_sets) = collect_inputs(&cli.inputs, &cli.ignore)?;
     let in_imports: usize = inputs.iter().flat_map(|i| &i.imports).map(|d| d.imports.len()).sum();
     let in_exports: usize = input_exports.iter().map(|e| e.exports.len()).sum();
     println!("Loaded {in_imports} imports, {in_exports} exports from {} input DLLs", inputs.len());
 
     if let Some(ref ini_path) = cli.export_ini {
-        crate::ini::write_ini(&input_exports, None, ini_path)?;
+        crate::ini::write_ini(&input_exports, None, &input_api_sets, ini_path)?;
         return Ok(());
     }
 
@@ -336,27 +387,26 @@ fn main() -> Result<()> {
         }
 
         for dll_imports in &input.imports {
-            match system_map.get(&dll_imports.dll_name) {
-                None => {
-                    errors.push(format!(
-                        "{}: imports {} function(s) from {} but it was not found in system sources",
-                        input.name, dll_imports.imports.len(), dll_imports.dll_name
-                    ));
-                    for import in &dll_imports.imports {
-                        match import {
-                            Import::ByName(name) => {
-                                errors.push(format!("  {}", name));
-                            }
-                            Import::ByOrdinal(ord) => {
-                                errors.push(format!("  ordinal {}", ord));
-                            }
-                        }
+            let known = system_map.contains_key(&dll_imports.dll_name)
+                || api_sets.contains_key(&dll_imports.dll_name);
+            if known {
+                for import in &dll_imports.imports {
+                    if let Err(msg) = resolve_import(&system_map, &api_sets, &input.name, &dll_imports.dll_name, import) {
+                        errors.push(format!("'{}': {}", input.name, msg));
                     }
                 }
-                Some(_) => {
-                    for import in &dll_imports.imports {
-                        if let Err(msg) = resolve_import(&system_map, &dll_imports.dll_name, import) {
-                            errors.push(format!("'{}': {}", input.name, msg));
+            } else {
+                errors.push(format!(
+                    "{}: imports {} function(s) from {} but it was not found in system sources",
+                    input.name, dll_imports.imports.len(), dll_imports.dll_name
+                ));
+                for import in &dll_imports.imports {
+                    match import {
+                        Import::ByName(name) => {
+                            errors.push(format!("  {}", name));
+                        }
+                        Import::ByOrdinal(ord) => {
+                            errors.push(format!("  ordinal {}", ord));
                         }
                     }
                 }
